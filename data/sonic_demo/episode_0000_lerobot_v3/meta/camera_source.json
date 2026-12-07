@@ -1,0 +1,16 @@
+{
+  "dataset_dir": "/home/karthus_chen/ycb_ws/datasets/data_convert/G1_WBT_SMPL_Brainco_Walk_To_Table_Put_Cups_And_Rack_Plates_In_Dishwasher",
+  "fps": 30.0,
+  "video_keys": [
+    "observation.images.head_stereo_left",
+    "observation.images.head_stereo_right",
+    "observation.images.wrist_left",
+    "observation.images.wrist_right"
+  ],
+  "episodes": [
+    {
+      "episode_index": 0,
+      "source_episode_index": 0
+    }
+  ]
+}

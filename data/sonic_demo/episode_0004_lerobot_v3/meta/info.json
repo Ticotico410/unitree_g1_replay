@@ -1,0 +1,78 @@
+{
+  "codebase_version": "v3.0",
+  "robot_type": "unitree_g1",
+  "total_episodes": 1,
+  "total_frames": 4931,
+  "total_tasks": 1,
+  "chunks_size": 1000,
+  "fps": 50,
+  "data_path": "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet",
+  "video_path": null,
+  "features": {
+    "action.motion_token": {
+      "dtype": "float32",
+      "shape": [
+        64
+      ]
+    },
+    "teleop.left_hand_joints": {
+      "dtype": "float32",
+      "shape": [
+        6
+      ]
+    },
+    "teleop.right_hand_joints": {
+      "dtype": "float32",
+      "shape": [
+        6
+      ]
+    },
+    "observation.robot_qpos": {
+      "dtype": "float32",
+      "shape": [
+        36
+      ]
+    },
+    "observation.smpl_joints": {
+      "dtype": "float32",
+      "shape": [
+        72
+      ]
+    },
+    "timestamp": {
+      "dtype": "float32",
+      "shape": [
+        1
+      ]
+    },
+    "frame_index": {
+      "dtype": "int64",
+      "shape": [
+        1
+      ]
+    },
+    "episode_index": {
+      "dtype": "int64",
+      "shape": [
+        1
+      ]
+    },
+    "index": {
+      "dtype": "int64",
+      "shape": [
+        1
+      ]
+    },
+    "task_index": {
+      "dtype": "int64",
+      "shape": [
+        1
+      ]
+    }
+  },
+  "data_files_size_in_mb": 100,
+  "video_files_size_in_mb": 200,
+  "sonic_eef_default": "brainco",
+  "sonic_hand_layout": "brainco_raw_6d_per_hand",
+  "sonic_qpos_key": "observation.robot_qpos"
+}
