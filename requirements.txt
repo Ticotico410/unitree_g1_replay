@@ -7,5 +7,6 @@ mcap
 scipy>=1.14
 onnxruntime
 pyzmq
+tqdm
 # Brainco/Dex1 DDS (also pulled by editable unitree_sdk2py install)
 cyclonedds==0.10.2

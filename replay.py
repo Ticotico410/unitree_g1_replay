@@ -189,7 +189,7 @@ def opencv_gui_available() -> bool:
 class ReplayPreview:
     """Display replay frames through OpenCV or a Matplotlib fallback."""
 
-    def __init__(self, requested_backend: str) -> None:
+    def __init__(self, requested_backend: str, *, quiet: bool = False) -> None:
         self.backend = requested_backend
         self.closed = False
         self.pending_action: str | None = None
@@ -212,7 +212,8 @@ class ReplayPreview:
                 raise PreviewError(f"failed to import Matplotlib: {exc}") from exc
             self.plt = plt
             self.plt.ion()
-        print(f"[Replay] preview backend: {self.backend}")
+        if not quiet:
+            print(f"[Replay] preview backend: {self.backend}")
 
     @staticmethod
     def _action_for_key(key: str | None) -> str | None:
@@ -1368,7 +1369,14 @@ def add_smpl_skeleton_to_scene(mujoco: Any, scene: Any, joints: np.ndarray, root
 class G1MujocoReplay:
     """MuJoCo replay that can render offscreen into the camera window."""
 
-    def __init__(self, model_path: str, offscreen: bool = False, *, comparison: bool = False) -> None:
+    def __init__(
+        self,
+        model_path: str,
+        offscreen: bool = False,
+        *,
+        comparison: bool = False,
+        quiet: bool = False,
+    ) -> None:
         if offscreen and "mujoco" not in sys.modules:
             os.environ["MUJOCO_GL"] = "egl"
         try:
@@ -1379,6 +1387,7 @@ class G1MujocoReplay:
             ) from exc
 
         self._mujoco = mujoco
+        self.quiet = quiet
         model_file = Path(model_path).expanduser().resolve()
         if not model_file.is_file():
             raise MujocoReplayError(f"MuJoCo model not found: {model_file}")
@@ -1424,7 +1433,7 @@ class G1MujocoReplay:
                 continue
             self._hand_qpos_by_joint[name] = int(self.model.jnt_qposadr[joint_id])
         self.has_brainco_hands = all(name in self._hand_qpos_by_joint for name in actuated)
-        if self.has_brainco_hands:
+        if self.has_brainco_hands and not self.quiet:
             print(f"[MuJoCo] Brainco hand DOFs enabled ({len(actuated)} actuated + distal mimics)")
 
         self.viewer = None
@@ -1459,7 +1468,8 @@ class G1MujocoReplay:
             cam.azimuth = 0.0
             cam.elevation = -18.0
             self._camera = cam
-            print(f"[MuJoCo] 已拼入相机窗口（无独立 MuJoCo 窗口）: {model_file}")
+            if not self.quiet:
+                print(f"[MuJoCo] 已拼入相机窗口（无独立 MuJoCo 窗口）: {model_file}")
         else:
             try:
                 import mujoco.viewer
@@ -1468,7 +1478,8 @@ class G1MujocoReplay:
                     "failed to import mujoco.viewer; install it with `python -m pip install mujoco`"
                 ) from exc
             self.viewer = mujoco.viewer.launch_passive(self.model, self.data)
-            print(f"[MuJoCo] viewer started with model: {model_file}")
+            if not self.quiet:
+                print(f"[MuJoCo] viewer started with model: {model_file}")
         rest = np.zeros(G1_QPOS_SIZE, dtype=float)
         rest[2] = 0.793
         rest[3] = 1.0
@@ -1570,7 +1581,7 @@ class G1MujocoReplay:
             self._smpl_joints, rotation = smpl_pose_to_world_joints(smpl_pose, anchor, smpl_world)
             self._smpl_root_R = HIP_AXIS_RZ_NEG90 @ rotation
             self._smpl_world = smpl_world
-            if smpl_source and smpl_source != self._smpl_source:
+            if smpl_source and smpl_source != self._smpl_source and not self.quiet:
                 print(
                     f"[MuJoCo] overlay SMPL skeleton from actions.{smpl_source} "
                     f"({'world FK' if smpl_world else '82D frame'}), "
@@ -1606,7 +1617,8 @@ class G1MujocoReplay:
         self._smpl_root_R = rotation
         self._smpl_world = True
         if source and source != self._smpl_source:
-            print(f"[MuJoCo] overlay SONIC SMPL skeleton from {source} (885 standing layout)")
+            if not self.quiet:
+                print(f"[MuJoCo] overlay SONIC SMPL skeleton from {source} (885 standing layout)")
             self._smpl_source = source
         self.has_smpl = True
         self._update_camera_lookat()
@@ -1655,7 +1667,7 @@ class G1MujocoReplay:
             )
             self._sonic_smpl_joints = joints
             self._sonic_smpl_root_R = rotation
-            if not self.has_sonic_smpl:
+            if not self.has_sonic_smpl and not self.quiet:
                 print("[MuJoCo] overlay SONIC SMPL on sync right panel (885 standing layout)")
             self.has_sonic_smpl = True
             self._sonic_smpl_source = "sonic_smpl_joints"
@@ -1907,6 +1919,32 @@ def _aligned_sonic_bundle(
     }
 
 
+def _plot_sync_joint_states(
+    output_path: Path,
+    time_s: np.ndarray,
+    reference: np.ndarray,
+    sonic: np.ndarray,
+    mse_deg2: np.ndarray,
+) -> None:
+    import matplotlib.pyplot as plt
+
+    figure, axes = plt.subplots(len(G1_HINGE_JOINTS), 1, figsize=(16, 52), sharex=True)
+    for joint_index, name in enumerate(G1_HINGE_JOINTS):
+        axis = axes[joint_index]
+        axis.plot(time_s, np.rad2deg(reference[:, joint_index]), label="885", linewidth=1.0)
+        axis.plot(time_s, np.rad2deg(sonic[:, joint_index]), label="SONIC", linewidth=1.0)
+        axis.set_title(f"{name}  MSE={mse_deg2[joint_index]:.2f} deg²", fontsize=8)
+        axis.grid(True, alpha=0.3)
+    axes[0].legend(loc="best", fontsize=8)
+    figure.supxlabel("Time (s)")
+    figure.supylabel("Motor position (degrees)")
+    figure.suptitle("885 and SONIC G1 motor states")
+    figure.tight_layout()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(output_path, dpi=160)
+    plt.close(figure)
+
+
 def replay_sync(args: argparse.Namespace) -> None:
     """885 MCAP cameras + recorded G1/SMPL beside SONIC MuJoCo G1."""
     episode = Path(args.data_885).expanduser().resolve()
@@ -1916,7 +1954,6 @@ def replay_sync(args: argparse.Namespace) -> None:
         args.sonic_data, episode_idx=int(args.sonic_episode_idx or 0)
     )
     bundle = _aligned_sonic_bundle(frames, rollout, args, episode.name)
-    source_time = bundle["source_time"]
     time_s = bundle["time_s"]
     sonic_qpos = bundle["sonic_qpos"]
     sonic_hand = bundle["sonic_hand"]
@@ -1927,25 +1964,17 @@ def replay_sync(args: argparse.Namespace) -> None:
     eef = str(rollout["eef"] or info.get("eef") or "brainco").strip().lower() or "brainco"
     prompt = episode_prompt(text)
     duration = float(time_s[last_tick] - time_s[first_tick])
-    hand_active = int(np.any(np.abs(sonic_hand) > 1e-6, axis=1).sum())
     model_path = resolve_mujoco_model_for_eef(args.mujoco_model, eef)
-    source_gaps = np.diff(source_time)
-    long_gaps = np.where(source_gaps > 0.25)[0]
-    print(f"[Replay] sync | {episode.name} | 885 G1+SMPL | SONIC G1+SMPL")
-    print(f"[Replay] hand overlay eef={eef} | sonic hand_cmd nonzero {hand_active}/{len(sonic_hand)}")
-    if model_path != str(Path(args.mujoco_model).expanduser()):
-        print(f"[Replay] using Brainco hand model: {model_path}")
-    if long_gaps.size:
-        worst = int(np.argmax(source_gaps))
-        print(
-            f"[Replay] MCAP timing: {long_gaps.size} pause gap(s) >0.25s "
-            f"(longest {source_gaps[worst]:.2f}s @ source frame {worst}→{worst + 1})"
-        )
     print("[Replay] Space: play/pause, Left/Right: step, Q: quit")
-    preview = ReplayPreview(args.preview_backend)
+    preview = ReplayPreview(args.preview_backend, quiet=True)
+    from tqdm import tqdm
+
+    total_frames = last_tick - first_tick + 1
+    progress = tqdm(total=total_frames, desc="[Replay] 回放", unit="帧")
     viewer = None
+    completed = False
     try:
-        viewer = G1MujocoReplay(model_path, offscreen=True, comparison=True)
+        viewer = G1MujocoReplay(model_path, offscreen=True, comparison=True, quiet=True)
         index = first_tick
         paused = True
         deadline_start = time.monotonic()
@@ -1960,6 +1989,10 @@ def replay_sync(args: argparse.Namespace) -> None:
             visual = (index, paused)
             display = None
             if visual != last_visual:
+                progress_frame = index - first_tick + 1
+                if progress_frame != progress.n:
+                    progress.n = progress_frame
+                    progress.refresh()
                 source_index = int(source_indices[index])
                 frame = frames[source_index]
                 hand_885 = select_hand_cmd(frame, args.g1_mode)
@@ -1980,7 +2013,8 @@ def replay_sync(args: argparse.Namespace) -> None:
                 last_visual = visual
             action = preview.show(display, wait_ms=8) or poll_console_action()
             if action == "quit":
-                return
+                completed = True
+                break
             if action in {"left", "right"}:
                 index = int(np.clip(index + (-1 if action == "left" else 1), first_tick, last_tick))
                 paused = True
@@ -1991,17 +2025,48 @@ def replay_sync(args: argparse.Namespace) -> None:
             elif action == "pause-only":
                 paused = True
             elif not paused and index == last_tick:
-                paused = True if not args.loop else False
                 if args.loop:
                     index = first_tick
+                else:
+                    completed = True
+                    break
             else:
                 continue
             start_time = time_s[index]
             deadline_start = time.monotonic()
     finally:
         preview.close()
+        progress.close()
         if viewer is not None:
             viewer.close()
+    if completed:
+        selected_ticks = slice(first_tick, last_tick + 1)
+        source_qpos = np.stack(
+            [select_control(frames[int(source_index)], args.g1_mode)[0] for source_index in source_indices]
+        )
+        reference_state = source_qpos[selected_ticks, :G1_QPOS_SIZE].copy()
+        sonic_state = sonic_qpos[selected_ticks, :G1_QPOS_SIZE].copy()
+        quaternion_dot = np.sum(reference_state[:, 3:7] * sonic_state[:, 3:7], axis=1)
+        sonic_state[quaternion_dot < 0.0, 3:7] *= -1.0
+        state_error = sonic_state - reference_state
+        state_mse = np.mean(np.square(state_error), axis=0)
+        overall_mse = float(np.mean(state_mse))
+        joint_mse_deg2 = np.mean(
+            np.square(np.rad2deg(state_error[:, 7:G1_QPOS_SIZE])), axis=0
+        )
+        requested_log_path = getattr(args, "log", None)
+        log_path = Path(requested_log_path) if requested_log_path is not None else Path("logs") / f"{episode.stem}_sync.png"
+        if log_path.suffix.lower() != ".png":
+            log_path = log_path.with_suffix(".png")
+        _plot_sync_joint_states(
+            log_path,
+            time_s[selected_ticks] - time_s[first_tick],
+            reference_state[:, 7:G1_QPOS_SIZE],
+            sonic_state[:, 7:G1_QPOS_SIZE],
+            joint_mse_deg2,
+        )
+        print(f"[Replay] 数据转换误差：MSE = {overall_mse:.4f}")
+        print(f"[Replay] 关节状态曲线已保存至：{log_path}")
 
 
 def replay_sonic(args: argparse.Namespace) -> None:
@@ -2384,6 +2449,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--speed", type=float, default=1.0, help="Playback speed multiplier")
     parser.add_argument("--loop", action="store_true")
+    parser.add_argument(
+        "--log",
+        type=Path,
+        default=None,
+        help="Save the sync joint-state plot here (default: logs/<episode>_sync.png)",
+    )
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--end-frame", type=int, default=-1, help="Inclusive final frame; -1 means final MCAP frame")
     parser.add_argument("--no-video", action="store_true", help="Validate/play without a preview window (885 only)")

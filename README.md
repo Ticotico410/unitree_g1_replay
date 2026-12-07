@@ -35,7 +35,7 @@ git clone https://huggingface.co/datasets/Ticotico410/g1_ref_data data/g1_ref_da
 | 关节旋转 | `actions.frame_axis` 为 24×3 Y-up 轴角，单位弧度。第 0 项是根朝向，其余项是相对父关节的局部旋转 | `smpl_pose[N,21,3]` 取关节 1–21，根朝向单独走 `body_quat_w` |
 | 关节点 | `actions.frame_pos` 为 82D 兼容字段，包含 24 点、根四元数与 6 路 885 腕参考 | `smpl_joints[N,24,3]` 使用 SONIC 自带的骨架做 FK，包含 22 个身体点与 SMPL-X 关节 39、54 两个拇指末端，最后变换到 SONIC 的根局部坐标 |
 | 根朝向 | Y-up 根轴角在 `frame_axis[:3]` | `body_quat_w[N,4]` 为 WXYZ，按 `Rx(+90°) × R_root_y × R_smpl_base⁻¹` 转换。局部点保留上游 FK 根点偏置 |
-| 腕参考 | 可选的 `wrist_q_ref` 为 885 GMR 顺序（Lr,Lp,Ly,Rr,Rp,Ry） | `joint_pos[N,29]` 优先写入录制的 GMR `wrist_q_ref`（Isaac 索引 23–28：左 roll、右 roll、左 pitch、右 pitch、左 yaw、右 yaw），仅在缺失参考的帧用肘 swing + 腕欧拉估计。`smpl_joints` 的腕和拇指端点按机器人 FK 对齐完整 root-local xyz |
+| 腕参考 | 可选的 `wrist_q_ref` 为 885 GMR 顺序（Lr,Lp,Ly,Rr,Rp,Ry） | `joint_pos[N,29]` 优先写入录制的 GMR `wrist_q_ref`（Isaac 索引 23–28：左 roll、右 roll、左 pitch、右 pitch、左 yaw、右 yaw），仅在缺失参考的帧用肘 swing + 腕欧拉估计。`smpl_joints` 的腕和拇指端点由标准 SONIC 骨架 FK 生成 |
 | 时间 | 优先读取 `sample_time_ns`。采集帧率以时间戳和元数据为准 | 控制频率 50 Hz，轴角用 SLERP 重采样。编码器读取从当前帧起连续 10 帧，片尾保持最后一帧 |
 
 参考 [885 录制字段](../wbc_505_smpl_885_cpp/src/record.cpp#L1330)、[SONIC PICO 输入处理](../GR00T-WholeBodyControl/gear_sonic/scripts/pico_manager_thread_server.py#L461)、[SONIC v3 协议](../GR00T-WholeBodyControl/docs/source/tutorials/zmq.md#protocol-v3--joint--smpl-combined-encode-mode-2)。
@@ -46,9 +46,9 @@ git clone https://huggingface.co/datasets/Ticotico410/g1_ref_data data/g1_ref_da
 
 离线 MuJoCo rollout 从 MCAP 第一帧的 `states.robot_q_current` 初始化 G1 浮动基座和 29 个关节。SONIC decoder 的关节观测和动作历史使用 IsaacLab 顺序，输出的 29 路动作转回 Unitree 电机顺序后再驱动 MuJoCo。`--encoder-mode g1` 也会把录制关节重排为 IsaacLab 顺序后送入 encoder。旧版转换脚本生成的数据需要从原始 MCAP 重新转换。
 
-转换时会把 885 录制的 G1 躯干朝向写回 SMPL spine（关节 3/6/9），让 encoder 看到的 torso 与 GMR 腰部一致；MuJoCo/`robot_qpos` 与真机 token 回放都由 SONIC decoder 算腰部。要改善纯 token 腰俯仰可用下方 v1.1 模型。
+转换使用 885 原始身体局部旋转，在 SONIC 模板上做 FK，保留标准骨长；GMR 腕参考通过 `joint_pos` 输入 encoder。MuJoCo/`robot_qpos` 与真机 token 回放的腰部由 SONIC decoder 输出。
 
-需要改善纯 token 回放的腰俯仰跟踪时，可用 `--model-dir ../GR00T-WholeBodyControl/gear_sonic_deploy/policy/sonic_v1_1` 选用官方 SONIC v1.1。转换器按 v1.1 的 1751 维观测布局，以当前机器人的航向计算参考根朝向，保留参考本身的俯仰和横滚。v1.1 生成的 token 需配套 v1.1 decoder，episode 元数据中的 `sonic_policy` 记录了模型版本。省略 `--model-dir` 会选用原版 release。 [SONIC v1.1 模型与部署说明](https://huggingface.co/nvidia/GEAR-SONIC#sonic-v11-inference)
+885 MCAP 转换默认使用 SONIC v1.1 encoder。转换器按 v1.1 的 1751 维观测布局，以当前机器人的航向计算参考根朝向，保留参考本身的俯仰和横滚。生成的 token 需配套 v1.1 decoder，episode 元数据中的 `sonic_policy` 记录了模型版本。 [SONIC v1.1 模型与部署说明](https://huggingface.co/nvidia/GEAR-SONIC#sonic-v11-inference)
 
 ```bash
 hf download nvidia/GEAR-SONIC \
@@ -63,7 +63,8 @@ source .venv/bin/activate
 python 885_to_sonic_convert.py \
   --input ../../datasets/data_convert/data/episode_0000.mcap \
   --output data/sonic_demo/episode_0000_lerobot_v3 \
-  --format lerobot_v3
+  --format lerobot_v3 \
+  --model-dir ../GR00T-WholeBodyControl/gear_sonic_deploy/policy/sonic_v1_1
 
 # 885：四路相机 + 录制 G1 + 885 SMPL 骨骼
 python replay.py \
@@ -80,7 +81,8 @@ python replay.py \
 python replay.py \
   --replay sync \
   --885-data ../../datasets/data_convert/data/episode_0000.mcap \
-  --sonic-data data/sonic_demo/episode_0000_lerobot_v3
+  --sonic-data data/sonic_demo/episode_0000_lerobot_v3 \
+  --log logs/episode_0000.png
 ```
 
 省略 `--input` 时优先使用 `data/episode_0000.mcap`，其次工作区样例。可传多个 MCAP 写入同一个 `--output` 数据集。可用 `--model-dir` 指定模型目录。三种 `--replay` 都自带 MuJoCo，无需 `--mujoco`；默认暂停，空格后播放；左右键步进，`Q` 退出。
@@ -122,16 +124,17 @@ python replay_real_sonic.py \
 
 ### 终端 1：启动 SONIC C++ deploy
 
-在 `unitree_g1_replay` 下运行。默认使用同级 `../GR00T-WholeBodyControl`，以 `zmq_manager` + release 模型启动真机控制器。等待终端显示 `Init done`，`O` 为急停键。 [上游真机操作](../GR00T-WholeBodyControl/docs/source/tutorials/vr_wholebody_teleop.md)
+在 `unitree_g1_replay` 下运行。默认使用同级 `../GR00T-WholeBodyControl` 中的 SONIC v1.1 encoder/decoder 和对应观测配置启动真机控制器，与 v1.1 转换出的 motion token 配套。使用 release token 时加 `--model release`。等待终端显示 `Init done`，`O` 为急停键。 [上游真机操作](../GR00T-WholeBodyControl/docs/source/tutorials/vr_wholebody_teleop.md)
 
 ```bash
 cd unitree_g1_replay
 
-# 启动真机 deploy（zmq_manager + release）
+# 启动真机 deploy（zmq_manager + SONIC v1.1）
 bash scripts/deploy_sonic.sh
 
-# 指定 DDS 网卡 / 低延迟模型 / 其他 SONIC 路径
+# 指定 DDS 网卡 / release 模型 / 低延迟模型 / 其他 SONIC 路径
 # bash scripts/deploy_sonic.sh deploy enp5s0
+# bash scripts/deploy_sonic.sh deploy --model release
 # bash scripts/deploy_sonic.sh deploy --low-latency
 # bash scripts/deploy_sonic.sh deploy --sonic-root /path/to/GR00T-WholeBodyControl
 

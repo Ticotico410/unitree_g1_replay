@@ -2,7 +2,7 @@
   "codebase_version": "v3.0",
   "robot_type": "unitree_g1",
   "total_episodes": 1,
-  "total_frames": 2664,
+  "total_frames": 1543,
   "total_tasks": 1,
   "chunks_size": 1000,
   "fps": 50,

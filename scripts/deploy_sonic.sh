@@ -6,12 +6,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SONIC_ROOT="${SONIC_ROOT:-$ROOT/../GR00T-WholeBodyControl}"
 DEPLOY_TARGET="real"
+MODEL_VARIANT="v1.1"
 LOW_LATENCY=false
 
-USAGE="Usage: $0 [deploy] [sim|real|IFACE] [--sonic-root PATH] [--low-latency]
+USAGE="Usage: $0 [deploy] [sim|real|IFACE] [--model v1.1|release] [--sonic-root PATH] [--low-latency]
   From unitree_g1_replay:
     bash scripts/deploy_sonic.sh
     bash scripts/deploy_sonic.sh deploy enp5s0
+    bash scripts/deploy_sonic.sh deploy --model v1.1
+    bash scripts/deploy_sonic.sh deploy --model release
     bash scripts/deploy_sonic.sh deploy --low-latency"
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
@@ -31,6 +34,18 @@ fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --model)
+      if [[ $# -lt 2 ]]; then
+        echo "--model requires v1.1 or release" >&2
+        exit 1
+      fi
+      MODEL_VARIANT="$2"
+      if [[ "$MODEL_VARIANT" != "v1.1" && "$MODEL_VARIANT" != "release" ]]; then
+        echo "Invalid model '$MODEL_VARIANT'. Use v1.1 or release." >&2
+        exit 1
+      fi
+      shift 2
+      ;;
     --sonic-root)
       SONIC_ROOT="$2"
       shift 2
@@ -89,15 +104,12 @@ link_if_missing() {
 
 ensure_release_models() {
   local release="$DEPLOY_DIR/policy/release"
-  local planner_dir="$DEPLOY_DIR/planner/target_vel/V2"
-  mkdir -p "$release" "$planner_dir"
+  mkdir -p "$release"
 
   local need_link=false
   for f in model_encoder.onnx model_decoder.onnx; do
     [[ -f "$release/$f" ]] || need_link=true
   done
-  [[ -f "$planner_dir/planner_sonic.onnx" ]] || need_link=true
-
   if [[ "$need_link" == true ]]; then
     local snap=""
     if snap="$(find_hf_release_snapshot)"; then
@@ -107,15 +119,13 @@ ensure_release_models() {
       if [[ -f "$snap/observation_config.yaml" ]]; then
         link_if_missing "$release/observation_config.yaml" "$snap/observation_config.yaml" || true
       fi
-      link_if_missing "$planner_dir/planner_sonic.onnx" "$snap/planner_sonic.onnx" || true
     fi
   fi
 
   local missing=()
   for f in \
     "$release/model_encoder.onnx" \
-    "$release/model_decoder.onnx" \
-    "$planner_dir/planner_sonic.onnx"; do
+    "$release/model_decoder.onnx"; do
     [[ -f "$f" ]] || missing+=("$f")
   done
   if ((${#missing[@]})); then
@@ -123,17 +133,42 @@ ensure_release_models() {
     printf '  %s\n' "${missing[@]}" >&2
     echo "[deploy] download into $DEPLOY_DIR, e.g.:" >&2
     echo "  hf download nvidia/GEAR-SONIC \\" >&2
-    echo "    model_encoder.onnx model_decoder.onnx observation_config.yaml planner_sonic.onnx \\" >&2
+    echo "    model_encoder.onnx model_decoder.onnx observation_config.yaml \\" >&2
     echo "    --local-dir /tmp/gear-sonic && \\" >&2
-    echo "    mkdir -p $release $planner_dir && \\" >&2
+    echo "    mkdir -p $release && \\" >&2
     echo "    ln -sfn /tmp/gear-sonic/model_encoder.onnx $release/model_encoder.onnx && \\" >&2
-    echo "    ln -sfn /tmp/gear-sonic/model_decoder.onnx $release/model_decoder.onnx && \\" >&2
-    echo "    ln -sfn /tmp/gear-sonic/planner_sonic.onnx $planner_dir/planner_sonic.onnx" >&2
+    echo "    ln -sfn /tmp/gear-sonic/model_decoder.onnx $release/model_decoder.onnx" >&2
     exit 1
   fi
 }
 
-ensure_release_models
+ensure_planner_model() {
+  local planner_file="$DEPLOY_DIR/planner/target_vel/V2/planner_sonic.onnx"
+  if [[ ! -f "$planner_file" ]]; then
+    local snap=""
+    if snap="$(find_hf_release_snapshot)"; then
+      link_if_missing "$planner_file" "$snap/planner_sonic.onnx" || true
+    fi
+  fi
+  if [[ ! -f "$planner_file" ]]; then
+    echo "[deploy] missing planner model: $planner_file" >&2
+    exit 1
+  fi
+}
+
+ensure_planner_model
+if [[ "$MODEL_VARIANT" == "release" && "$LOW_LATENCY" != true ]]; then
+  ensure_release_models
+fi
+if [[ "$MODEL_VARIANT" == "v1.1" && "$LOW_LATENCY" != true ]]; then
+  V1_1_DIR="$DEPLOY_DIR/policy/sonic_v1_1"
+  for REQUIRED_FILE in model_encoder.onnx model_decoder.onnx observation_config.yaml; do
+    if [[ ! -f "$V1_1_DIR/$REQUIRED_FILE" ]]; then
+      echo "[deploy] Missing SONIC v1.1 file: $V1_1_DIR/$REQUIRED_FILE" >&2
+      exit 1
+    fi
+  done
+fi
 
 cd "$DEPLOY_DIR"
 # setup_env.sh / ROS setup expand optional env vars; disable nounset while sourcing.
@@ -169,7 +204,14 @@ if [[ "$LOW_LATENCY" == true ]]; then
   DEPLOY_ARGS+=(--cp "$LOW_LATENCY_MODEL" --obs-config "$LOW_LATENCY_CONFIG")
   echo "[deploy] SONIC model=low-latency (SMPL 4-frame lookahead)"
 else
-  echo "[deploy] SONIC model=release (default)"
+  if [[ "$MODEL_VARIANT" == "v1.1" ]]; then
+    V1_1_MODEL="policy/sonic_v1_1/model"
+    V1_1_CONFIG="policy/sonic_v1_1/observation_config.yaml"
+    DEPLOY_ARGS+=(--cp "$V1_1_MODEL" --obs-config "$V1_1_CONFIG")
+    echo "[deploy] SONIC model=v1.1 (matches v1.1 motion tokens)"
+  else
+    echo "[deploy] SONIC model=release"
+  fi
 fi
 
 echo "[deploy] sonic-root=$SONIC_ROOT target=$DEPLOY_TARGET input=zmq_manager"

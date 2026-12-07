@@ -63,9 +63,6 @@ KD[[4, 5, 10, 11, 13, 14]] *= 2
 POSE_FIELDS = ("smpl_joints", "smpl_pose", "body_quat_w", "joint_pos", "joint_vel", "frame_index")
 POSE_SHAPES = ((24, 3), (21, 3), (4,), (29,), (29,), ())
 TIMELINE_FIELDS = ("time_s", "frame_index", "source_time_s", "source_frame_index", "source_sample_time_ns")
-# SMPL wrist and thumb output indices. Each thumb follows its wrist's xyz offset.
-SMPL_WRIST_JOINTS = (20, 21)
-SMPL_WRIST_FOLLOWERS = (22, 23)
 # 885 wrist_q_ref is Lr,Lp,Ly,Rr,Rp,Ry. IsaacLab joint_pos[23:29] is Lr,Rr,Lp,Rp,Ly,Ry.
 WRIST_REF_TO_ISAAC = (0, 3, 1, 4, 2, 5)
 
@@ -179,107 +176,6 @@ def joint_pos_from_wrist_q_ref(wrist_q_ref: np.ndarray) -> np.ndarray:
     return joint_pos
 
 
-def robot_wrist_local_offsets(
-    robot_q: np.ndarray, smpl_joints: np.ndarray, body: Rotation, sonic_root: Path
-) -> np.ndarray:
-    """Align recorded G1 wrist FK with SMPL wrists in the SMPL root frame."""
-    import mujoco
-
-    scene = sonic_root / "gear_sonic_deploy/g1/scene_29dof.xml"
-    model = mujoco.MjModel.from_xml_path(str(scene))
-    data = mujoco.MjData(model)
-    joint_ids = [model.joint(name).id for name in G1_HINGE_JOINTS]
-    qadr = model.jnt_qposadr[joint_ids]
-    left_id = model.body("left_wrist_yaw_link").id
-    right_id = model.body("right_wrist_yaw_link").id
-    pelvis_id = model.body("pelvis").id
-    offsets = np.zeros((len(robot_q), 2, 3), dtype=np.float64)
-    for index, q in enumerate(robot_q):
-        data.qpos[:7] = q[:7]
-        data.qpos[qadr] = q[7:36]
-        mujoco.mj_kinematics(model, data)
-        pelvis = data.xpos[pelvis_id]
-        wrist_world = data.xpos[[left_id, right_id]]
-        wrist_local = body[index].inv().apply(wrist_world - pelvis)
-        smpl_local = smpl_joints[index, list(SMPL_WRIST_JOINTS)] - smpl_joints[index, 0]
-        offsets[index] = wrist_local - smpl_local
-    return offsets
-
-
-def align_smpl_wrist_positions(joints: np.ndarray, offsets: np.ndarray) -> np.ndarray:
-    """Apply root-local xyz offsets to each wrist and its thumb tip."""
-    aligned = joints.copy()
-    for side, (wrist, follower) in enumerate(zip(SMPL_WRIST_JOINTS, SMPL_WRIST_FOLLOWERS)):
-        aligned[:, wrist] += offsets[:, side]
-        aligned[:, follower] += offsets[:, side]
-    return aligned
-
-
-def align_smpl_spine_orientation(
-    pose: np.ndarray, _body: Rotation, robot_q: np.ndarray, sonic_root: Path
-) -> tuple[np.ndarray, float]:
-    """Retarget the SMPL spine chain to the measured G1 torso orientation.
-
-    The 885 SMPL rotations describe the tracked person, while the GMR retargeter
-    independently produces the actual G1 waist pitch/roll/yaw. The SMPL encoder
-    does not receive those G1 waist joints directly. Distribute the orientation
-    delta across SMPL spine joints 3, 6, and 9 so its terminal torso frame matches
-    G1 FK while keeping SONIC's learned skeletal rest lengths.
-    """
-    import mujoco
-
-    model = mujoco.MjModel.from_xml_path(
-        str(sonic_root / "gear_sonic_deploy/g1/scene_29dof.xml")
-    )
-    data = mujoco.MjData(model)
-    joint_ids = [model.joint(name).id for name in G1_HINGE_JOINTS]
-    qadr = model.jnt_qposadr[joint_ids]
-    pelvis_id = model.body("pelvis").id
-    torso_id = model.body("torso_link").id
-    local_pose = pose.reshape(len(pose), 21, 3)
-    corrected_pose = np.empty_like(local_pose)
-    delta_angles = []
-    fractions = {3: 1.0 / 3.0, 6: 2.0 / 3.0, 9: 1.0}
-    for frame, q in enumerate(robot_q):
-        data.qpos[:7] = q[:7]
-        data.qpos[qadr] = q[7:36]
-        mujoco.mj_forward(model, data)
-        pelvis = Rotation.from_quat(data.xquat[pelvis_id], scalar_first=True)
-        torso = Rotation.from_quat(data.xquat[torso_id], scalar_first=True)
-        # B maps SONIC SMPL coordinates into the body-root coordinate system.
-        local = [Rotation.identity() for _ in range(24)]
-        local[1:22] = list(Rotation.from_rotvec(local_pose[frame]))
-        target_global = [Rotation.identity() for _ in range(24)]
-        target_global[9] = SMPL_BASE.inv() * (pelvis.inv() * torso) * SMPL_BASE
-        for joint in range(1, 24):
-            parent = SMPL_PARENTS[joint]
-            if joint != 9:
-                target_global[joint] = target_global[parent] * local[joint]
-
-        original_global = [Rotation.identity() for _ in range(24)]
-        for joint in range(1, 24):
-            parent = SMPL_PARENTS[joint]
-            original_global[joint] = original_global[parent] * local[joint]
-        delta = target_global[9] * original_global[9].inv()
-        delta_angles.append(delta.magnitude())
-        corrected_global = [Rotation.identity() for _ in range(24)]
-        for joint in range(1, 24):
-            parent = SMPL_PARENTS[joint]
-            if joint in fractions:
-                corrected_global[joint] = (
-                    Rotation.from_rotvec(delta.as_rotvec() * fractions[joint])
-                    * original_global[joint]
-                )
-            else:
-                corrected_global[joint] = corrected_global[parent] * local[joint]
-            corrected_local = corrected_global[parent].inv() * corrected_global[joint]
-            if joint <= 21:
-                corrected_pose[frame, joint - 1] = corrected_local.as_rotvec()
-
-    mean_delta_deg = float(np.rad2deg(np.mean(delta_angles)))
-    return corrected_pose, mean_delta_deg
-
-
 def convert_source_arrays(
     poses: list[np.ndarray] | np.ndarray,
     robot_q_source: list[np.ndarray | None],
@@ -342,16 +238,6 @@ def convert_source_arrays(
     pose = poses[:, 1:]
     root_z = Y_TO_Z * Rotation.from_rotvec(poses[:, 0])
     body = root_z * SMPL_BASE.inv()
-    root = sonic_root or SONIC_ROOT
-    if all(value is not None for value in robot_q_source):
-        robot_q = resample_hold(
-            source_time, np.asarray(robot_q_source, dtype=float), query_time
-        )
-        pose, mean_spine_delta = align_smpl_spine_orientation(pose, body, robot_q, root)
-        print(
-            f"[SONIC] {source_name}: aligned SMPL spine orientation to G1 torso FK "
-            f"(mean correction {mean_spine_delta:.1f} deg)"
-        )
     local_rot = Rotation.from_rotvec(pose.reshape(-1, 3)).as_matrix().reshape(-1, 21, 3, 3)
     points = np.zeros((len(time_s), 24, 3))
     global_rot = np.broadcast_to(np.eye(3), (*points.shape[:2], 3, 3)).copy()
@@ -377,19 +263,6 @@ def convert_source_arrays(
         joint_pos[~has_wrist_ref] = sonic_wrist_positions(pose[~has_wrist_ref])
         print(f"[SONIC] {source_name}: wrist_q_ref missing on "
               f"{np.count_nonzero(~has_wrist_ref)}/{len(time_s)} ticks; estimated from SMPL")
-
-    # Match SMPL wrists to the recorded G1 wrist positions in root-local xyz.
-    if all(value is not None for value in robot_q_source):
-        robot_q = resample_hold(source_time, np.asarray(robot_q_source, dtype=float), query_time)
-        wrist_offsets = robot_wrist_local_offsets(robot_q, joints, body, root)
-        joints = align_smpl_wrist_positions(joints, wrist_offsets)
-        mean_offsets = np.linalg.norm(wrist_offsets, axis=2).mean(axis=0)
-        print(
-            f"[SONIC] {source_name}: aligned root-local SMPL wrist xyz to robot_q FK "
-            f"(mean |Δ| L/R {mean_offsets[0]:.3f}/{mean_offsets[1]:.3f} m)"
-        )
-    else:
-        print(f"[SONIC] {source_name}: robot_q_current missing; skip wrist-position alignment")
 
     if all(value is not None for value in hand_cmd_source):
         hand_cmd = resample_hold(source_time, np.asarray(hand_cmd_source, dtype=float), query_time)
